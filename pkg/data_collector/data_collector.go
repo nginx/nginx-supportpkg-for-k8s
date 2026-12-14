@@ -66,6 +66,12 @@ type DataCollector struct {
 	K8sHelmClientSet      map[string]helmClient.Client
 	ExcludeDBData         bool
 	ExcludeTimeSeriesData bool
+	ExcludeAgentConfigs   bool
+	ExcludeAPIStats       bool
+	OutputDir             string
+	Debug                 bool
+	LogTailLines          int64
+	LogSince              time.Duration
 	IHealthCreds          *IHealthCreds
 	PodExecutor           func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error)
 	QueryCRD              func(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error)
@@ -94,6 +100,8 @@ type Command struct {
 	Ts      CommandTiming `json:"ts"`
 	Output  string        `json:"output"`
 	RetCode int           `json:"retcode,omitempty"`
+	Status  string        `json:"status,omitempty"` // "completed", "failed" or "skipped"
+	Error   string        `json:"error,omitempty"`
 }
 
 type CommandTiming struct {
@@ -157,7 +165,11 @@ func NewDataCollector(collector *DataCollector) error {
 	// Set up the DataCollector options
 	collector.BaseDir = tmpDir
 	collector.LogFile = logFile
-	collector.Logger = log.New(logFile, "", log.LstdFlags|log.LUTC|log.Lmicroseconds|log.Lshortfile)
+	var logWriter io.Writer = logFile
+	if collector.Debug {
+		logWriter = io.MultiWriter(logFile, os.Stderr)
+	}
+	collector.Logger = log.New(logWriter, "", log.LstdFlags|log.LUTC|log.Lmicroseconds|log.Lshortfile)
 	collector.K8sHelmClientSet = make(map[string]helmClient.Client)
 	collector.PodExecutor = collector.RealPodExecutor
 	collector.QueryCRD = collector.RealQueryCRD
@@ -177,6 +189,13 @@ func NewDataCollector(collector *DataCollector) error {
 	return nil
 }
 
+// Debugf logs only when the Debug option is set.
+func (c *DataCollector) Debugf(format string, args ...any) {
+	if c.Debug && c.Logger != nil {
+		c.Logger.Printf("\t[debug] "+format+"\n", args...)
+	}
+}
+
 func (c *DataCollector) WrapUp(product string) (string, error) {
 
 	unixTime := time.Now().Unix()
@@ -184,12 +203,20 @@ func (c *DataCollector) WrapUp(product string) (string, error) {
 	tarballName := fmt.Sprintf("%s-supportpkg-%s.tar.gz", product, unixTimeString)
 	tarballRootDirName := "."
 
+	if c.OutputDir != "" {
+		if err := os.MkdirAll(c.OutputDir, 0755); err != nil {
+			return tarballName, fmt.Errorf("unable to create output directory %s: %w", c.OutputDir, err)
+		}
+		tarballName = filepath.Join(c.OutputDir, tarballName)
+	}
+
 	err := c.LogFile.Close()
 	if err != nil {
 		return tarballName, err
 	}
 
-	file, err := os.Create(tarballName)
+	// The package can contain cluster details, so it is only readable by the user running the tool.
+	file, err := os.OpenFile(tarballName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return tarballName, err
 	}
@@ -319,12 +346,12 @@ func (c *DataCollector) RealQueryCRD(crd crds.Crd, namespace string, ctx context
 		return nil, err
 	}
 
-	result := client.Get().
-		Namespace(namespace). // Specify the namespace if needed
-		Resource(crd.Resource).
-		Do(ctx)
+	request := client.Get()
+	if !crd.ClusterScoped {
+		request = request.Namespace(namespace)
+	}
 
-	return result.Raw()
+	return request.Resource(crd.Resource).Do(ctx).Raw()
 }
 
 func (c *DataCollector) AllNamespacesExist() bool {
@@ -398,7 +425,8 @@ func (c *DataCollector) GenerateManifest(product string, startTime time.Time, jo
 		Entitlement:  entitlement,
 	}
 
-	// Convert job timings to commands format
+	// Convert job timings to commands format. Every entry maps to a file in the package: CI verifies that the
+	// manifest and the package contents match one to one, so jobs that wrote no files get no entry.
 	for _, job := range jobTimings {
 		for _, filename := range job.Files {
 			command := Command{
@@ -409,6 +437,8 @@ func (c *DataCollector) GenerateManifest(product string, startTime time.Time, jo
 					End:   job.EndTime,
 				},
 				Output: filename,
+				Status: job.Status,
+				Error:  job.Error,
 			}
 			if job.Status == "failed" {
 				command.RetCode = 1

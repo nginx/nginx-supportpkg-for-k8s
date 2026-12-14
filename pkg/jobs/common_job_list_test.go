@@ -512,3 +512,57 @@ func TestCommonJobList_AllJobsFileCreation(t *testing.T) {
 		assert.Greater(t, len(allFiles), 10, "Should create multiple files across all jobs")
 	})
 }
+
+func TestCommonJobList_CollectPodsLogs_PreviousLogsOnlyAfterRestart(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "nginx-pod", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "nginx"},
+			{Name: "sidecar"},
+		}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "nginx", RestartCount: 2},
+			{Name: "sidecar", RestartCount: 0},
+		}},
+	}
+
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewSimpleClientset(pod)
+
+	ch := make(chan JobResult, 1)
+	CommonJobList()[1].Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	logs := func(name string) string { return filepath.Join(dc.BaseDir, "logs", "default", name) }
+	assert.Contains(t, result.Files, logs("nginx-pod__nginx.txt"))
+	assert.Contains(t, result.Files, logs("nginx-pod__nginx.previous.txt"))
+	assert.Contains(t, result.Files, logs("nginx-pod__sidecar.txt"))
+	assert.NotContains(t, result.Files, logs("nginx-pod__sidecar.previous.txt"))
+}
+
+func TestCollectContainerLog_AppliesTailAndSince(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
+	})
+	dc.LogTailLines = 50
+	dc.LogSince = 2 * time.Minute
+
+	var options *corev1.PodLogOptions
+	dc.K8sCoreClientSet.(*fake.Clientset).PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "log" {
+			options = action.(k8stesting.GenericAction).GetValue().(*corev1.PodLogOptions)
+		}
+		return false, nil, nil
+	})
+
+	result := JobResult{Files: map[string][]byte{}}
+	collectContainerLog(dc, &result, "default", "p", "c", true)
+
+	if assert.NotNil(t, options) {
+		assert.True(t, options.Previous)
+		assert.Equal(t, int64(50), *options.TailLines)
+		assert.Equal(t, int64(120), *options.SinceSeconds)
+	}
+}

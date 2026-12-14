@@ -30,6 +30,7 @@ import (
 
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/data_collector"
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/jobs"
+	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/redact"
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/version"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -157,11 +158,15 @@ func Execute() {
 					}
 
 					if skipped {
+						jobInfo.Status = "skipped"
 						fmt.Print(" SKIPPED\n")
 					} else if err != nil {
+						jobInfo.Status = "failed"
+						jobInfo.Error = redact.String(err.Error())
 						fmt.Printf(" FAILED: %s\n", err)
 						failedJobs++
 					} else {
+						jobInfo.Status = "completed"
 						fmt.Print(" COMPLETED\n")
 					}
 
@@ -222,6 +227,12 @@ func Execute() {
 
 	rootCmd.Flags().BoolVarP(&collector.ExcludeDBData, "exclude-db-data", "d", false, "exclude DB data collection")
 	rootCmd.Flags().BoolVarP(&collector.ExcludeTimeSeriesData, "exclude-time-series-data", "t", false, "exclude time series data collection")
+	rootCmd.Flags().BoolVar(&collector.ExcludeAgentConfigs, "exclude-agent-configs", false, "exclude NGINX Agent config collection (NGF only)")
+	rootCmd.Flags().BoolVar(&collector.ExcludeAPIStats, "exclude-api-stats", false, "exclude NGINX Plus API stats collection (NGF only)")
+	rootCmd.Flags().StringVar(&collector.OutputDir, "output-dir", "", "directory to write the support package to (default: current directory)")
+	rootCmd.Flags().BoolVar(&collector.Debug, "debug", false, "print verbose log lines to stderr as well as supportpkg.log")
+	rootCmd.Flags().Int64Var(&collector.LogTailLines, "tail", 0, "only collect the last N lines of each container log (default: all)")
+	rootCmd.Flags().DurationVar(&collector.LogSince, "since", 0, "only collect container logs newer than this duration, for example 1h (default: all)")
 	rootCmd.Flags().BoolVarP(&uploadToIHealth, "upload-to-ihealth", "u", false, "upload support package to F5 iHealth")
 
 	versionStr := "nginx-supportpkg - version: " + version.Version + " - build: " + version.Build + "\n"
@@ -235,7 +246,9 @@ func Execute() {
 			"\n nginx-supportpkg -v|--version" +
 			"\n nginx-supportpkg [-n|--namespace] ns1 [-n|--namespace] ns2 [-p|--product] [nic,ngf,ngx,nim,plm]" +
 			"\n nginx-supportpkg [-n|--namespace] ns1,ns2 [-p|--product] [nic,ngf,ngx,nim,plm]" +
-			"\n nginx-supportpkg [-n|--namespace] ns1 [-n|--namespace] ns2 [-p|--product] [nim] [-d|--exclude-db-data] [-t|--exclude-time-series-data] [-u|--upload-to-ihealth] \n")
+			"\n nginx-supportpkg [-n|--namespace] ns1 [-n|--namespace] ns2 [-p|--product] [nim] [-d|--exclude-db-data] [-t|--exclude-time-series-data] [-u|--upload-to-ihealth]" +
+			"\n nginx-supportpkg [-n|--namespace] ns1 [-p|--product] [ngf] [--exclude-agent-configs] [--exclude-api-stats]" +
+			"\n nginx-supportpkg [-n|--namespace] ns1 [-p|--product] [nic,ngf,ngx,nim,plm] [--output-dir] dir [--tail] lines [--since] duration [--debug] \n")
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)

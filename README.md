@@ -18,13 +18,30 @@ Currently, [NIC](https://github.com/nginxinc/kubernetes-ingress), [NGF](https://
 Depending on the product, the plugin might collect some or all of the following global and namespace-specific information:
 
 - k8s version, nodes information and CRDs
-- pods logs
+- pods logs (current logs, plus the previous logs of containers that have restarted)
 - list of pods, events, configmaps, services, deployments, statefulsets, replicasets and leases
 - k8s metrics
 - helm deployments
 - `nginx -T` output from NGINX pods
 
-The plugin DOES NOT collect secrets or coredumps.
+### What is not collected
+
+The plugin DOES NOT collect:
+
+- Kubernetes Secrets (secret names and file paths can still appear in other output, for example in `nginx -T`, pod specs and the NGINX Agent config)
+- core dumps
+- the contents of NGINX certificate and key files, njs or Lua scripts, or files outside of those listed above
+- host-level information such as `ps`, `lsof` or `vmstat` output
+
+The package is only partly redacted. For NGF, text collected from pods (`nginx -T`, `nginx -V`, agent config), the Gateway API and `gateway.nginx.org` objects (including snippets and filters) and pod state is passed through a best-effort filter that replaces URL credentials, bearer and basic tokens, JWTs, literal values of credential-like headers and variables (for example `proxy_set_header Authorization ...`) and `password`, `secret`, `token`, `api key` pairs with `<redacted>`. The filter does not guarantee that nothing sensitive remains, and it is not applied to other collected data such as pod logs, pod and deployment specs, ConfigMaps and events. The package still contains pod, namespace and node names, internal IP addresses and cluster IDs. Review it before attaching it to a public issue. The package file is created with `0600` permissions.
+
+NGINX Plus API keyval zones are not collected, because they hold runtime data that can include tokens.
+
+Only pods that are controlled by a workload (a Deployment, ReplicaSet, DaemonSet or StatefulSet) and carry the Gateway label are treated as NGF data plane pods. Output from namespaces you do not control should be treated as untrusted.
+
+### Required permissions
+
+The user running the plugin needs `get`/`list` on the resources above in the selected namespaces and cluster-wide for nodes, CRDs, ClusterRoles and ClusterRoleBindings, `get` on `pods/log`, and `create` on `pods/exec` for the products that run commands in pods (NGF, NIC, NGINX and NIM).
 
 ## Prerequisites
 * Install [krew](https://krew.sigs.k8s.io), the plugin manager for kubectl command-line tool, from the [official pages](https://krew.sigs.k8s.io/docs/user-guide/setup/install/)
@@ -77,6 +94,22 @@ Optional flags:
 * `-u` or `--upload-to-ihealth` uploads the generated support package directly to F5 iHealth.
 * `-d` or `--exclude-db-data` excludes database data from collection (NIM only).
 * `-t` or `--exclude-time-series-data` excludes time series data from collection (NIM only).
+* `--exclude-agent-configs` skips collecting `/etc/nginx-agent/nginx-agent.conf` from NGF data plane pods (NGF only).
+* `--exclude-api-stats` skips collecting NGINX Plus API output from NGF data plane pods (NGF only).
+* `--output-dir` writes the support package to the given directory instead of the current directory.
+* `--tail` limits each container log to the last N lines (default: all lines).
+* `--since` limits each container log to the given duration, for example `--since 1h` (default: all).
+* `--debug` also prints verbose log lines to stderr. They are always written to `supportpkg.log` in the package.
+
+For `-p ngf`, the NGF version is taken from the control plane image tag, and `nginx -T`, `nginx -V`, the agent config, and NGINX Plus API output (when available) are collected from data plane pods. Data plane pods are discovered by the `gateway.networking.k8s.io/gateway-name` label, so pass the namespace of each Gateway with `-n`. The NGINX Agent logs to stdout in NGF, so its output is in the pod logs. The NGF job list also collects:
+
+- `pod-state/<namespace>/<pod>.json`: phase, conditions, restart counts, current and last termination state of every container (including init containers) of the NGF control plane and data plane pods
+- `crds/<namespace>/*.json`: the `gateway.nginx.org` resources (NginxProxy, NginxGateway, policies, filters) and the Gateway, HTTPRoute and GRPCRoute objects, including their `status`
+- `crds/cluster/gatewayclasses.json`: the cluster-scoped GatewayClass objects
+
+Resources whose CRD is not installed in the cluster are skipped and noted in `supportpkg.log`.
+
+`manifest.json` lists every collected file with the job that produced it, and that job's status (`completed` or `failed`) and error. Jobs that wrote no files, such as skipped jobs, are only recorded in `supportpkg.log`.
 
 ### Basic Usage
 

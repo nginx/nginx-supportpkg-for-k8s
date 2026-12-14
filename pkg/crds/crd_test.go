@@ -43,3 +43,27 @@ func TestGetPLMCRDList(t *testing.T) {
 		assert.True(t, found, "GetPLMCRDList should include "+res)
 	}
 }
+
+func TestGetNGFCRDList(t *testing.T) {
+	crdList := GetNGFCRDList()
+
+	byResource := map[string]Crd{}
+	for _, crd := range crdList {
+		_, duplicate := byResource[crd.Group+"/"+crd.Resource]
+		assert.False(t, duplicate, "duplicate entry for %s.%s", crd.Resource, crd.Group)
+		byResource[crd.Group+"/"+crd.Resource] = crd
+	}
+
+	// NginxProxy and ObservabilityPolicy are served as v1alpha2 by the NGF chart.
+	assert.Equal(t, "v1alpha2", byResource["gateway.nginx.org/nginxproxies"].Version)
+	assert.Equal(t, "v1alpha2", byResource["gateway.nginx.org/observabilitypolicies"].Version)
+	assert.Equal(t, "v1alpha1", byResource["gateway.nginx.org/nginxgateways"].Version)
+
+	for _, resource := range []string{"gateways", "httproutes", "grpcroutes", "gatewayclasses"} {
+		crd, ok := byResource["gateway.networking.k8s.io/"+resource]
+		assert.True(t, ok, "GetNGFCRDList should include Gateway API %s", resource)
+		assert.Equal(t, "v1", crd.Version)
+	}
+	assert.True(t, byResource["gateway.networking.k8s.io/gatewayclasses"].ClusterScoped)
+	assert.False(t, byResource["gateway.networking.k8s.io/gateways"].ClusterScoped)
+}
