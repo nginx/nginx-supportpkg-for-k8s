@@ -24,6 +24,7 @@ package redact
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -31,7 +32,7 @@ import (
 const placeholder = "<redacted>"
 
 var (
-	urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s"'@]+@`)
+	urlUserinfo = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s"'@?#]+@`)
 
 	authToken = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{16,}`)
 
@@ -49,7 +50,12 @@ var (
 
 	// key: value or key=value, where the key ends with a credential-like word. Keys such as "tokenpath" or
 	// "secretRef" do not end with the word and are kept, as are file paths in directives without a separator.
-	keyValue = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|token))(["']?\s*[:=]\s*["']?)([^\s"';,&]+)`)
+	// The value is a quoted string (which may hold spaces) or a run of characters up to the next delimiter. Groups
+	// 3 to 5 capture the opening quote of each form, so the replacement can keep the quotes.
+	keyValue = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?key|token))(["']?\s*[:=]\s*)(?:(")[^"\n]*"|(')[^'\n]*'|(["']?)[^\s"';,&]+)`)
+
+	// sensitiveKey matches JSON object keys whose string and number values are credentials.
+	sensitiveKey = regexp.MustCompile(`(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?key|token|authorization)$`)
 )
 
 // Text redacts credentials embedded in free text, such as NGINX configuration, logs and snippets.
@@ -60,7 +66,7 @@ func Text(data []byte) []byte {
 	data = authHeader.ReplaceAll(data, []byte("${1}"+placeholder))
 	data = proxySetHeader.ReplaceAll(data, []byte("${1}${2}"+placeholder))
 	data = setVariable.ReplaceAll(data, []byte("${1}${2}"+placeholder))
-	data = keyValue.ReplaceAll(data, []byte("${1}${2}"+placeholder))
+	data = keyValue.ReplaceAll(data, []byte("${1}${2}${3}${4}${5}"+placeholder+"${3}${4}"))
 	return data
 }
 
@@ -72,10 +78,8 @@ func String(s string) string {
 // JSON redacts every string value of a JSON document and returns it indented. JSON structure, keys and numbers
 // are preserved. If data is not valid JSON, it is redacted as text instead.
 func JSON(data []byte) []byte {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	var document any
-	if err := decoder.Decode(&document); err != nil {
+	document, ok := decodeJSON(data)
+	if !ok {
 		return Text(data)
 	}
 
@@ -89,6 +93,35 @@ func JSON(data []byte) []byte {
 	return bytes.TrimRight(out.Bytes(), "\n")
 }
 
+// decodeJSON decodes data only if it consists of exactly one JSON value, so that text which merely starts with
+// JSON, such as "[1] OOMKilled", is never truncated.
+func decodeJSON(data []byte) (any, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, false
+	}
+	return value, true
+}
+
+// isSecretValue reports whether value is a non-empty string or number held under a credential-like key.
+func isSecretValue(key string, value any) bool {
+	switch v := value.(type) {
+	case string:
+		if v == "" {
+			return false
+		}
+	case json.Number:
+	default:
+		return false
+	}
+	return sensitiveKey.MatchString(key)
+}
+
 func redactValue(value any) any {
 	switch v := value.(type) {
 	case string:
@@ -99,7 +132,11 @@ func redactValue(value any) any {
 		}
 	case map[string]any:
 		for key := range v {
-			v[key] = redactValue(v[key])
+			if isSecretValue(key, v[key]) {
+				v[key] = placeholder
+			} else {
+				v[key] = redactValue(v[key])
+			}
 		}
 	}
 	return value
@@ -111,10 +148,7 @@ func redactValue(value any) any {
 func redactString(s string) string {
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) > 1 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		var nested any
-		decoder := json.NewDecoder(strings.NewReader(trimmed))
-		decoder.UseNumber()
-		if err := decoder.Decode(&nested); err == nil {
+		if nested, ok := decodeJSON([]byte(trimmed)); ok {
 			var out bytes.Buffer
 			encoder := json.NewEncoder(&out)
 			encoder.SetEscapeHTML(false)

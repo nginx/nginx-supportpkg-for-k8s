@@ -2,6 +2,7 @@ package redact
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,4 +88,58 @@ func TestJSON_RedactsJSONEmbeddedInStrings(t *testing.T) {
 	annotation := doc["metadata"].(map[string]any)["annotations"].(map[string]any)["kubectl.kubernetes.io/last-applied-configuration"].(string)
 	var nested map[string]any
 	assert.NoError(t, json.Unmarshal([]byte(annotation), &nested), "the embedded document stays valid JSON")
+}
+
+func TestJSON_RedactsSensitiveKeys(t *testing.T) {
+	out := string(JSON([]byte(`{"password":"hunter2","apiKey":"live-123","count":5,"secretName":"keep","empty":{"token":""},"nested":{"client_secret":"abc"}}`)))
+	for _, leaked := range []string{"hunter2", "live-123", `"abc"`} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("%q leaked: %s", leaked, out)
+		}
+	}
+	for _, kept := range []string{`"secretName": "keep"`, `"count": 5`, `"token": ""`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("expected %q to be kept: %s", kept, out)
+		}
+	}
+}
+
+func TestString_DoesNotTruncateStringsStartingWithJSON(t *testing.T) {
+	for _, in := range []string{"[1] OOMKilled: password=hunter2", "{} extra details"} {
+		out := String(in)
+		if strings.Contains(out, "hunter2") {
+			t.Errorf("secret leaked: %q", out)
+		}
+		if !strings.HasPrefix(out, in[:3]) || len(out) < 10 {
+			t.Errorf("string truncated: %q -> %q", in, out)
+		}
+	}
+	out := string(JSON([]byte(`{"message":"[1] OOMKilled: password=hunter2"}`)))
+	if !strings.Contains(out, "[1] OOMKilled") || strings.Contains(out, "hunter2") {
+		t.Errorf("unexpected output: %s", out)
+	}
+}
+
+func TestText_RedactsQuotedValuesWithSpaces(t *testing.T) {
+	cases := map[string]string{
+		`password: "my secret pass"`:   `password: "<redacted>"`,
+		`secret='two words' next`:      `secret='<redacted>' next`,
+		`{"token": "a b c", "x": "y"}`: `{"token": "<redacted>", "x": "y"}`,
+		`password: "unterminated pass`: `password: "<redacted> pass`,
+	}
+	for in, want := range cases {
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestText_KeepsQueryStringEmail(t *testing.T) {
+	in := "https://example.com?email=user@domain.com"
+	if got := String(in); got != in {
+		t.Errorf("String(%q) = %q", in, got)
+	}
+	if got := String("https://user:pw@example.com/"); got != "https://<redacted>@example.com/" {
+		t.Errorf("userinfo not redacted: %q", got)
+	}
 }

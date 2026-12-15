@@ -19,10 +19,12 @@ limitations under the License.
 package crds
 
 type Crd struct {
-	Resource      string
-	Group         string
-	Version       string
-	ClusterScoped bool
+	Resource string
+	Group    string
+	Version  string
+	// FallbackVersion is queried when the cluster does not serve Version. It is optional.
+	FallbackVersion string
+	ClusterScoped   bool
 }
 
 func GetNICCRDList() []Crd {
@@ -93,7 +95,8 @@ func GetNICCRDList() []Crd {
 
 // GetNGFCRDList returns the NGF resources collected by the ngf product: the gateway.nginx.org CRDs shipped
 // with the NGF chart and the Gateway API resources NGF reconciles. Resources that are not installed in the
-// cluster (for example CRDs added in newer NGF versions) are skipped at collection time.
+// cluster (for example CRDs added in newer NGF versions) are skipped at collection time. NginxProxy and
+// ObservabilityPolicy are v1alpha2 in current NGF releases and fall back to v1alpha1 for NGF 1.x.
 func GetNGFCRDList() []Crd {
 	crdList := []Crd{
 		{Resource: "accesspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
@@ -101,8 +104,8 @@ func GetNGFCRDList() []Crd {
 		{Resource: "clientsettingspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
 		{Resource: "externalloadbalancers", Group: "gateway.nginx.org", Version: "v1alpha1"},
 		{Resource: "nginxgateways", Group: "gateway.nginx.org", Version: "v1alpha1"},
-		{Resource: "nginxproxies", Group: "gateway.nginx.org", Version: "v1alpha2"},
-		{Resource: "observabilitypolicies", Group: "gateway.nginx.org", Version: "v1alpha2"},
+		{Resource: "nginxproxies", Group: "gateway.nginx.org", Version: "v1alpha2", FallbackVersion: "v1alpha1"},
+		{Resource: "observabilitypolicies", Group: "gateway.nginx.org", Version: "v1alpha2", FallbackVersion: "v1alpha1"},
 		{Resource: "payloadprocessors", Group: "gateway.nginx.org", Version: "v1alpha1"},
 		{Resource: "proxysettingspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
 		{Resource: "ratelimitpolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},

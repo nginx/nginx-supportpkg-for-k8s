@@ -55,7 +55,8 @@ func collectContainerLog(dc *data_collector.DataCollector, result *JobResult, na
 		options.TailLines = &dc.LogTailLines
 	}
 	if dc.LogSince > 0 {
-		sinceSeconds := int64(dc.LogSince.Seconds())
+		// The API rejects 0, so a positive sub-second duration is rounded up to one second.
+		sinceSeconds := max(int64(dc.LogSince.Seconds()), 1)
 		options.SinceSeconds = &sinceSeconds
 	}
 	dc.Debugf("Collecting logs for %s/%s container %s (previous=%t)", namespace, pod, container, previous)

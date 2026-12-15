@@ -566,3 +566,26 @@ func TestCollectContainerLog_AppliesTailAndSince(t *testing.T) {
 		assert.Equal(t, int64(120), *options.SinceSeconds)
 	}
 }
+
+func TestCollectContainerLog_SubSecondSinceRoundsUp(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
+	})
+	dc.LogSince = 500 * time.Millisecond
+
+	var options *corev1.PodLogOptions
+	dc.K8sCoreClientSet.(*fake.Clientset).PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "log" {
+			options = action.(k8stesting.GenericAction).GetValue().(*corev1.PodLogOptions)
+		}
+		return false, nil, nil
+	})
+
+	collectContainerLog(dc, &JobResult{Files: map[string][]byte{}}, "default", "p", "c", false)
+
+	if assert.NotNil(t, options) {
+		assert.Equal(t, int64(1), *options.SinceSeconds)
+	}
+}

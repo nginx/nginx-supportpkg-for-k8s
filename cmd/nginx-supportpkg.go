@@ -47,6 +47,14 @@ func Execute() {
 		Use:   "nginx-supportpkg",
 		Short: "nginx-supportpkg - a tool to create Ingress Controller diagnostics package",
 		Long:  `nginx-supportpkg - a tool to create Ingress Controller diagnostics package`,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			if err := collector.ValidateLogOptions(); err != nil {
+				cmd.SilenceUsage = true
+				cmd.SilenceErrors = true
+				return err
+			}
+			return nil
+		},
 		Run: func(cmd *cobra.Command, args []string) {
 			startTime := time.Now()
 			err := data_collector.NewDataCollector(&collector)
@@ -230,7 +238,7 @@ func Execute() {
 	rootCmd.Flags().BoolVar(&collector.ExcludeAgentConfigs, "exclude-agent-configs", false, "exclude NGINX Agent config collection (NGF only)")
 	rootCmd.Flags().BoolVar(&collector.ExcludeAPIStats, "exclude-api-stats", false, "exclude NGINX Plus API stats collection (NGF only)")
 	rootCmd.Flags().StringVar(&collector.OutputDir, "output-dir", "", "directory to write the support package to (default: current directory)")
-	rootCmd.Flags().BoolVar(&collector.Debug, "debug", false, "print verbose log lines to stderr as well as supportpkg.log")
+	rootCmd.Flags().BoolVar(&collector.Debug, "debug", false, "enable verbose [debug] log lines, written to supportpkg.log and stderr")
 	rootCmd.Flags().Int64Var(&collector.LogTailLines, "tail", 0, "only collect the last N lines of each container log (default: all)")
 	rootCmd.Flags().DurationVar(&collector.LogSince, "since", 0, "only collect container logs newer than this duration, for example 1h (default: all)")
 	rootCmd.Flags().BoolVarP(&uploadToIHealth, "upload-to-ihealth", "u", false, "upload support package to F5 iHealth")

@@ -16,8 +16,10 @@ import (
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/mock"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -54,8 +56,9 @@ func TestNGFJobList(t *testing.T) {
 func TestNGFJobExecNginxGatewayVersion(t *testing.T) {
 	client := fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "nginx-gateway-test-pod",
-			Namespace: "default",
+			Name:            "nginx-gateway-test-pod",
+			Namespace:       "default",
+			OwnerReferences: replicaSetOwner(),
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
@@ -118,6 +121,7 @@ func TestNGFJobExecNginxT(t *testing.T) {
 				{Name: "nginx"},
 			},
 		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	})
 
 	dc := mock.SetupMockDataCollector(t)
@@ -542,6 +546,7 @@ func TestNGFJobList_CommandExecutionFailure(t *testing.T) {
 						{Name: "nginx", Image: "nginx:latest"},
 					},
 				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 
 			client := fake.NewSimpleClientset(nginxGatewayPod)
@@ -769,7 +774,7 @@ func TestNGFJobList_ExecNginxGatewayVersion_FromImageTag(t *testing.T) {
 
 func TestNGFJobList_ExecNginxGatewayVersion_FallbackToHelp(t *testing.T) {
 	client := fake.NewClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "ngf-controller", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ngf-controller", Namespace: "default", OwnerReferences: replicaSetOwner()},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "nginx-gateway", Image: "nginx-gateway@sha256:abc"}},
 		},
@@ -802,7 +807,8 @@ func TestNGFJobList_ExecNginxT_DataPlaneDiscovery(t *testing.T) {
 				Labels:          map[string]string{ngfGatewayNameLabel: "my-gw"},
 				OwnerReferences: replicaSetOwner(),
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		},
 		// Data plane pod for a Gateway whose name is too long for a label.
 		&corev1.Pod{
@@ -811,7 +817,18 @@ func TestNGFJobList_ExecNginxT_DataPlaneDiscovery(t *testing.T) {
 				Annotations:     map[string]string{ngfGatewayNameLabel: "long-gw"},
 				OwnerReferences: replicaSetOwner(),
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		// Evicted data plane pod: exec would fail, so it is skipped.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "evicted-gw-nginx", Namespace: "default",
+				Labels:          map[string]string{ngfGatewayNameLabel: "my-gw"},
+				OwnerReferences: replicaSetOwner(),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed},
 		},
 		// Control plane pod only: has no nginx container, so it must not be exec'd.
 		&corev1.Pod{
@@ -866,7 +883,8 @@ func ngfDataPlaneTestPod() *corev1.Pod {
 			Labels:          map[string]string{ngfGatewayNameLabel: "gw"},
 			OwnerReferences: replicaSetOwner(),
 		},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 }
 
@@ -1074,5 +1092,63 @@ func TestNGFJobList_PodStateIsRedacted(t *testing.T) {
 
 	for _, content := range result.Files {
 		assert.NotContains(t, string(content), "hunter2")
+	}
+}
+
+func TestNGFJobList_ExecNginxGatewayVersion_FallbackSkipsPodWithoutOwner(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "bare-controller", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "nginx-gateway", Image: "nginx-gateway@sha256:abc"}},
+		},
+	})
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		t.Errorf("PodExecutor should not be called for a pod without a workload owner")
+		return nil, nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "exec-nginx-gateway-version").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	assert.Empty(t, result.Files)
+}
+
+func TestNGFPlusAPIScript_GuardsMissingCurlAndVersion(t *testing.T) {
+	assert.Contains(t, ngfPlusAPIScript, "command -v curl")
+	assert.Contains(t, ngfPlusAPIScript, `[ -z "$V" ]`)
+	assert.NotContains(t, ngfPlusAPIScript, "curl -s --unix-socket", "every curl call needs --max-time")
+}
+
+func TestNGFJobList_CRDObjects_FallsBackToServedVersion(t *testing.T) {
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: "gateway.nginx.org", Resource: "nginxproxies"}, "")
+	var nginxProxyVersions []string
+	dc := mock.SetupMockDataCollector(t)
+	dc.Namespaces = []string{"ns1", "ns2"}
+	dc.QueryCRD = func(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error) {
+		switch crd.Resource {
+		case "nginxproxies":
+			nginxProxyVersions = append(nginxProxyVersions, namespace+"/"+crd.Version)
+			if crd.Version != "v1alpha1" {
+				return nil, notFound
+			}
+		case "observabilitypolicies":
+			return nil, fmt.Errorf("forbidden")
+		}
+		return []byte(`{"items":[]}`), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "crd-objects").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	// The fallback is only probed once: the second namespace goes straight to the served version.
+	assert.Equal(t, []string{"ns1/v1alpha2", "ns1/v1alpha1", "ns2/v1alpha1"}, nginxProxyVersions)
+	for _, namespace := range dc.Namespaces {
+		assert.Contains(t, result.Files, filepath.Join(dc.BaseDir, "crds", namespace, "nginxproxies.json"))
+		// Errors other than NotFound do not trigger the fallback.
+		assert.NotContains(t, result.Files, filepath.Join(dc.BaseDir, "crds", namespace, "observabilitypolicies.json"))
 	}
 }

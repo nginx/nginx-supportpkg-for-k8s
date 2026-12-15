@@ -57,6 +57,8 @@ func TestGetNGFCRDList(t *testing.T) {
 	// NginxProxy and ObservabilityPolicy are served as v1alpha2 by the NGF chart.
 	assert.Equal(t, "v1alpha2", byResource["gateway.nginx.org/nginxproxies"].Version)
 	assert.Equal(t, "v1alpha2", byResource["gateway.nginx.org/observabilitypolicies"].Version)
+	// NGF 1.x only serves v1alpha1 for NginxProxy.
+	assert.Equal(t, "v1alpha1", byResource["gateway.nginx.org/nginxproxies"].FallbackVersion)
 	assert.Equal(t, "v1alpha1", byResource["gateway.nginx.org/nginxgateways"].Version)
 
 	for _, resource := range []string{"gateways", "httproutes", "grpcroutes", "gatewayclasses"} {

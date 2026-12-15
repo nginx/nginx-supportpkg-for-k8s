@@ -189,6 +189,17 @@ func NewDataCollector(collector *DataCollector) error {
 	return nil
 }
 
+// ValidateLogOptions rejects negative --tail and --since values.
+func (c *DataCollector) ValidateLogOptions() error {
+	if c.LogTailLines < 0 {
+		return fmt.Errorf("--tail must not be negative, got %d", c.LogTailLines)
+	}
+	if c.LogSince < 0 {
+		return fmt.Errorf("--since must not be negative, got %s", c.LogSince)
+	}
+	return nil
+}
+
 // Debugf logs only when the Debug option is set.
 func (c *DataCollector) Debugf(format string, args ...any) {
 	if c.Debug && c.Logger != nil {
@@ -301,6 +312,7 @@ func (c *DataCollector) WrapUp(product string) (string, error) {
 }
 
 func (c *DataCollector) RealPodExecutor(namespace string, pod string, container string, command []string, ctx context.Context) ([]byte, error) {
+	c.Debugf("Executing %v in %s/%s container %s", command, namespace, pod, container)
 	req := c.K8sCoreClientSet.CoreV1().RESTClient().Post().
 		Namespace(namespace).
 		Resource("pods").
@@ -334,6 +346,7 @@ func (c *DataCollector) RealPodExecutor(namespace string, pod string, container 
 }
 
 func (c *DataCollector) RealQueryCRD(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error) {
+	c.Debugf("Querying %s.%s/%s in %q", crd.Resource, crd.Group, crd.Version, namespace)
 
 	schemeGroupVersion := schema.GroupVersion{Group: crd.Group, Version: crd.Version}
 	negotiatedSerializer := scheme.Codecs.WithoutConversion()

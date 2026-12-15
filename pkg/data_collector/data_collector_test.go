@@ -203,3 +203,18 @@ func TestDebugf_OnlyLogsWhenEnabled(t *testing.T) {
 		t.Errorf("expected debug output, got %q", buf.String())
 	}
 }
+
+func TestValidateLogOptions(t *testing.T) {
+	valid := []DataCollector{{}, {LogTailLines: 10, LogSince: time.Hour}}
+	for _, dc := range valid {
+		if err := dc.ValidateLogOptions(); err != nil {
+			t.Errorf("unexpected error for %+v: %v", dc, err)
+		}
+	}
+	invalid := []DataCollector{{LogTailLines: -1}, {LogSince: -time.Second}}
+	for _, dc := range invalid {
+		if err := dc.ValidateLogOptions(); err == nil {
+			t.Errorf("expected error for tail=%d since=%s", dc.LogTailLines, dc.LogSince)
+		}
+	}
+}

@@ -25,6 +25,7 @@ import (
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/data_collector"
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/redact"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"path/filepath"
 	"strings"
@@ -95,11 +96,13 @@ func imageTag(image string) string {
 // Keyval zones are deliberately not collected: they hold runtime data that can include tokens and client details.
 const ngfPlusAPIScript = `S=/var/run/nginx/nginx-plus-api.sock
 if [ ! -S "$S" ]; then echo "NGINX Plus API not available"; exit 0; fi
-V=$(curl -s --unix-socket "$S" http://localhost/api/ | tr -d '[] ' | awk -F, '{print $NF}')
+if ! command -v curl >/dev/null 2>&1; then echo "curl not available in the container"; exit 0; fi
+V=$(curl -s --max-time 3 --unix-socket "$S" http://localhost/api/ | tr -d '[] ' | awk -F, '{print $NF}')
+if [ -z "$V" ]; then echo "NGINX Plus API did not return a version"; exit 0; fi
 echo "API_VERSION: $V"
 for p in nginx processes connections slabs http/requests http/server_zones http/location_zones http/caches http/upstreams; do
   echo "**** /api/$V/$p ****"
-  curl -s --unix-socket "$S" "http://localhost/api/$V/$p"
+  curl -s --max-time 3 --unix-socket "$S" "http://localhost/api/$V/$p"
   echo
 done`
 
@@ -154,7 +157,6 @@ func forEachPod(dc *data_collector.DataCollector, ctx context.Context, fn func(n
 
 // execInPod runs command in a container, recording and logging any failure in result.
 func execInPod(dc *data_collector.DataCollector, ctx context.Context, result *JobResult, namespace, pod, container string, command []string) ([]byte, bool) {
-	dc.Debugf("Executing %v in %s/%s container %s", command, namespace, pod, container)
 	res, err := dc.PodExecutor(namespace, pod, container, command, ctx)
 	if err != nil {
 		result.Error = err
@@ -185,6 +187,10 @@ func ngfDataPlaneExecJob(name string, timeout time.Duration, excluded func(*data
 				if !isNGFDataPlanePod(pod) {
 					return
 				}
+				if pod.Status.Phase != corev1.PodRunning {
+					dc.Logger.Printf("\tSkipping %s for pod %s in namespace %s: pod is %s\n", name, pod.Name, namespace, pod.Status.Phase)
+					return
+				}
 				if res, ok := execInPod(dc, ctx, &jobResult, namespace, pod.Name, ngfDataPlaneContainer, command); ok {
 					jobResult.Files[execFilePath(dc, namespace, pod.Name, fileSuffix)] = redact.Text(res)
 				}
@@ -192,6 +198,25 @@ func ngfDataPlaneExecJob(name string, timeout time.Duration, excluded func(*data
 			ch <- jobResult
 		},
 	}
+}
+
+// queryCRD queries a CRD at its preferred version and, if the cluster does not serve it, at its fallback version.
+// served caches the version that worked for each resource.
+func queryCRD(dc *data_collector.DataCollector, ctx context.Context, crd crds.Crd, namespace string, served map[string]string) ([]byte, error) {
+	key := crd.Resource + "." + crd.Group
+	if version, ok := served[key]; ok {
+		crd.Version, crd.FallbackVersion = version, ""
+	}
+	result, err := dc.QueryCRD(crd, namespace, ctx)
+	if err != nil && crd.FallbackVersion != "" && apierrors.IsNotFound(err) {
+		dc.Debugf("%s.%s/%s is not served, trying %s", crd.Resource, crd.Group, crd.Version, crd.FallbackVersion)
+		crd.Version, crd.FallbackVersion = crd.FallbackVersion, ""
+		result, err = dc.QueryCRD(crd, namespace, ctx)
+	}
+	if err == nil {
+		served[key] = crd.Version
+	}
+	return result, err
 }
 
 func NGFJobList() []Job {
@@ -212,7 +237,11 @@ func NGFJobList() []Job {
 						jobResult.Files[file] = []byte("image: " + container.Image + "\nversion: " + tag + "\n")
 						return
 					}
-					// Digest-pinned or untagged image: fall back to the binary's output.
+					// Digest-pinned or untagged image: fall back to the binary's output, only in pods owned by a workload.
+					if !hasWorkloadOwner(pod) {
+						dc.Logger.Printf("\tSkipping exec in pod %s in namespace %s: pod has no workload owner\n", pod.Name, namespace)
+						return
+					}
 					if res, ok := execInPod(dc, ctx, &jobResult, namespace, pod.Name, ngfControlPlaneContainer, command); ok {
 						jobResult.Files[file] = append([]byte("image: "+container.Image+"\n"), res...)
 					}
@@ -226,9 +255,10 @@ func NGFJobList() []Job {
 			Timeout: time.Second * 30,
 			Execute: func(dc *data_collector.DataCollector, ctx context.Context, ch chan JobResult) {
 				jobResult := JobResult{Files: make(map[string][]byte), Error: nil}
+				// served remembers which version of a CRD the cluster answered to, so a fallback is not retried per namespace.
+				served := map[string]string{}
 				collect := func(crd crds.Crd, namespace, dir string) {
-					dc.Debugf("Querying %s.%s/%s in %q", crd.Resource, crd.Group, crd.Version, namespace)
-					result, err := dc.QueryCRD(crd, namespace, ctx)
+					result, err := queryCRD(dc, ctx, crd, namespace, served)
 					if err != nil {
 						dc.Logger.Printf("\tCRD %s.%s/%s could not be collected in namespace %s: %v\n", crd.Resource, crd.Group, crd.Version, namespace, err)
 						return

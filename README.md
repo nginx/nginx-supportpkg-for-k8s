@@ -97,9 +97,9 @@ Optional flags:
 * `--exclude-agent-configs` skips collecting `/etc/nginx-agent/nginx-agent.conf` from NGF data plane pods (NGF only).
 * `--exclude-api-stats` skips collecting NGINX Plus API output from NGF data plane pods (NGF only).
 * `--output-dir` writes the support package to the given directory instead of the current directory.
-* `--tail` limits each container log to the last N lines (default: all lines).
-* `--since` limits each container log to the given duration, for example `--since 1h` (default: all).
-* `--debug` also prints verbose log lines to stderr. They are always written to `supportpkg.log` in the package.
+* `--tail` limits each container log to the last N lines (default: all lines). Negative values are rejected.
+* `--since` limits each container log to the given duration, for example `--since 1h` (default: all). Durations under one second are rounded up to one second, and negative values are rejected.
+* `--debug` enables verbose `[debug]` log lines for pod logs, pod execs and CRD queries. They are written to `supportpkg.log` in the package and to stderr.
 
 For `-p ngf`, the NGF version is taken from the control plane image tag, and `nginx -T`, `nginx -V`, the agent config, and NGINX Plus API output (when available) are collected from data plane pods. Data plane pods are discovered by the `gateway.networking.k8s.io/gateway-name` label, so pass the namespace of each Gateway with `-n`. The NGINX Agent logs to stdout in NGF, so its output is in the pod logs. The NGF job list also collects:
 
