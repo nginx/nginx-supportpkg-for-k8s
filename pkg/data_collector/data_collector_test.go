@@ -152,7 +152,7 @@ func TestWrapUp_WritesToOutputDir(t *testing.T) {
 	}
 }
 
-func TestGenerateManifest_RecordsStatusPerFile(t *testing.T) {
+func TestGenerateManifest_OnlyListsFilesAndRetCode(t *testing.T) {
 	dc := &DataCollector{BaseDir: t.TempDir(), Logger: log.New(io.Discard, "", 0)}
 	jobs := []JobInfo{
 		{Name: "ok-job", Status: "completed", Files: []string{"/a.json"}},
@@ -180,11 +180,17 @@ func TestGenerateManifest_RecordsStatusPerFile(t *testing.T) {
 	if len(byName) != 2 {
 		t.Fatalf("only jobs that wrote files get an entry, got %d", len(byName))
 	}
-	if c := byName["ok-job"]; c.Status != "completed" || c.Output != "/a.json" || c.RetCode != 0 {
+	if c := byName["ok-job"]; c.Output != "/a.json" || c.RetCode != 0 {
 		t.Errorf("unexpected entry for completed job: %+v", c)
 	}
-	if c := byName["partial-job"]; c.Status != "failed" || c.Error != "boom" || c.RetCode != 1 {
+	if c := byName["partial-job"]; c.RetCode != 1 {
 		t.Errorf("unexpected entry for failed job: %+v", c)
+	}
+	if manifest.Log != "/supportpkg.log" {
+		t.Errorf("expected log path in manifest, got %q", manifest.Log)
+	}
+	if bytes.Contains(data, []byte(`"status"`)) || bytes.Contains(data, []byte(`"error"`)) {
+		t.Errorf("manifest must not contain non-schema command fields: %s", data)
 	}
 }
 

@@ -109,7 +109,7 @@ For `-p ngf`, the NGF version is taken from the control plane image tag, and `ng
 
 Resources whose CRD is not installed in the cluster are skipped and noted in `supportpkg.log`.
 
-`manifest.json` lists every collected file with the job that produced it, and that job's status (`completed` or `failed`) and error. Jobs that wrote no files, such as skipped jobs, are only recorded in `supportpkg.log`.
+`manifest.json` lists every collected file with the job that produced it, and points to `supportpkg.log`. Job status and errors, including skipped jobs and jobs that wrote no files, are only recorded in `supportpkg.log`.
 
 ### Basic Usage
 

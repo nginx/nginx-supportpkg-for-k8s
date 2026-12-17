@@ -83,6 +83,7 @@ type Manifest struct {
 	PackageType  string        `json:"package_type"`
 	RootDir      string        `json:"root_dir,omitempty"`
 	Commands     []Command     `json:"commands,omitempty"`
+	Log          string        `json:"log,omitempty"`
 	Entitlement  any           `json:"entitlement,omitempty"`
 	ProductInfo  ProductInfo   `json:"product_info"`
 	PlatformInfo PlatformInfo  `json:"platform_info"`
@@ -100,8 +101,6 @@ type Command struct {
 	Ts      CommandTiming `json:"ts"`
 	Output  string        `json:"output"`
 	RetCode int           `json:"retcode,omitempty"`
-	Status  string        `json:"status,omitempty"` // "completed", "failed" or "skipped"
-	Error   string        `json:"error,omitempty"`
 }
 
 type CommandTiming struct {
@@ -435,6 +434,7 @@ func (c *DataCollector) GenerateManifest(product string, startTime time.Time, jo
 		ProductInfo:  info,
 		PlatformInfo: platformInfo,
 		Commands:     []Command{},
+		Log:          "/supportpkg.log",
 		Entitlement:  entitlement,
 	}
 
@@ -450,8 +450,6 @@ func (c *DataCollector) GenerateManifest(product string, startTime time.Time, jo
 					End:   job.EndTime,
 				},
 				Output: filename,
-				Status: job.Status,
-				Error:  job.Error,
 			}
 			if job.Status == "failed" {
 				command.RetCode = 1
