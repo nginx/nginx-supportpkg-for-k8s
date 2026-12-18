@@ -16,11 +16,18 @@ import (
 	"github.com/nginxinc/nginx-k8s-supportpkg/pkg/mock"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+func replicaSetOwner() []metav1.OwnerReference {
+	controller := true
+	return []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", Controller: &controller}}
+}
 
 func TestNGFJobList(t *testing.T) {
 	jobs := NGFJobList()
@@ -28,7 +35,7 @@ func TestNGFJobList(t *testing.T) {
 		t.Error("expected jobs to be returned")
 	}
 
-	expectedJobs := []string{"exec-nginx-gateway-version", "exec-nginx-t", "crd-objects"}
+	expectedJobs := []string{"exec-nginx-gateway-version", "exec-nginx-t", "crd-objects", "ngf-pod-state", "exec-nginx-v", "exec-agent-config", "exec-api-stats"}
 	if len(jobs) != len(expectedJobs) {
 		t.Errorf("expected %d jobs, got %d", len(expectedJobs), len(jobs))
 	}
@@ -49,8 +56,9 @@ func TestNGFJobList(t *testing.T) {
 func TestNGFJobExecNginxGatewayVersion(t *testing.T) {
 	client := fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "nginx-gateway-test-pod",
-			Namespace: "default",
+			Name:            "nginx-gateway-test-pod",
+			Namespace:       "default",
+			OwnerReferences: replicaSetOwner(),
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
@@ -103,14 +111,17 @@ func TestNGFJobExecNginxGatewayVersion(t *testing.T) {
 func TestNGFJobExecNginxT(t *testing.T) {
 	client := fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "nginx-gateway-test-pod",
-			Namespace: "default",
+			Name:            "nginx-gateway-test-pod",
+			Namespace:       "default",
+			Labels:          map[string]string{ngfGatewayNameLabel: "gw"},
+			OwnerReferences: replicaSetOwner(),
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{
 				{Name: "nginx"},
 			},
 		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	})
 
 	dc := mock.SetupMockDataCollector(t)
@@ -525,15 +536,17 @@ func TestNGFJobList_CommandExecutionFailure(t *testing.T) {
 			// Create nginx-gateway pod for testing
 			nginxGatewayPod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "nginx-gateway-deployment-123",
-					Namespace: "default",
+					Name:            "nginx-gateway-deployment-123",
+					Namespace:       "default",
+					OwnerReferences: replicaSetOwner(),
 				},
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
-						{Name: "nginx-gateway", Image: "nginx-gateway:latest"},
+						{Name: "nginx-gateway", Image: "nginx-gateway@sha256:0123456789abcdef"},
 						{Name: "nginx", Image: "nginx:latest"},
 					},
 				},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 
 			client := fake.NewSimpleClientset(nginxGatewayPod)
@@ -627,7 +640,14 @@ func TestNGFJobList_CRDObjects_Success(t *testing.T) {
 
 	// Get the expected CRDs from GetNGFCRDList()
 	expectedCRDs := crds.GetNGFCRDList()
-	expectedFileCount := len(expectedCRDs) * len(dc.Namespaces)
+	expectedFileCount := 0
+	for _, crd := range expectedCRDs {
+		if crd.ClusterScoped {
+			expectedFileCount++
+		} else {
+			expectedFileCount += len(dc.Namespaces)
+		}
+	}
 
 	// Verify expected number of files created
 	assert.Len(t, result.Files, expectedFileCount,
@@ -636,6 +656,9 @@ func TestNGFJobList_CRDObjects_Success(t *testing.T) {
 	// Verify file paths and content for each CRD and namespace
 	for _, namespace := range dc.Namespaces {
 		for _, crd := range expectedCRDs {
+			if crd.ClusterScoped {
+				continue
+			}
 			expectedPath := filepath.Join(tmpDir, "crds", namespace, crd.Resource+".json")
 			content, exists := result.Files[expectedPath]
 
@@ -718,4 +741,414 @@ func TestNGFJobList_CRDObjects_QueryFailure(t *testing.T) {
 
 	assert.Greater(t, successfulFiles, 0, "Should have some successful CRD files")
 	assert.Nil(t, result.Error, "Job should not fail even if some CRDs fail to collect")
+}
+
+func TestNGFJobList_ExecNginxGatewayVersion_FromImageTag(t *testing.T) {
+	client := fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ngf-controller", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "nginx-gateway", Image: "registry.local:5000/nginx/nginx-gateway-fabric:2.1.0"},
+			},
+		},
+	})
+
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = client
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		t.Errorf("PodExecutor should not be called when the image has a tag")
+		return nil, nil
+	}
+
+	ch := make(chan JobResult, 1)
+	NGFJobList()[0].Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	assert.Len(t, result.Files, 1)
+	for name, content := range result.Files {
+		assert.True(t, strings.HasSuffix(name, "ngf-controller__nginx-gateway-version.txt"))
+		assert.Contains(t, string(content), "version: 2.1.0")
+	}
+}
+
+func TestNGFJobList_ExecNginxGatewayVersion_FallbackToHelp(t *testing.T) {
+	client := fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ngf-controller", Namespace: "default", OwnerReferences: replicaSetOwner()},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "nginx-gateway", Image: "nginx-gateway@sha256:abc"}},
+		},
+	})
+
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = client
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		assert.Equal(t, "nginx-gateway", container)
+		return []byte("usage output"), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	NGFJobList()[0].Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	for _, content := range result.Files {
+		assert.Contains(t, string(content), "usage output")
+	}
+	assert.Len(t, result.Files, 1)
+}
+
+func TestNGFJobList_ExecNginxT_DataPlaneDiscovery(t *testing.T) {
+	client := fake.NewClientset(
+		// Provisioned data plane pod whose name does not contain "nginx-gateway".
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "my-gw-nginx-5d8f", Namespace: "default",
+				Labels:          map[string]string{ngfGatewayNameLabel: "my-gw"},
+				OwnerReferences: replicaSetOwner(),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		// Data plane pod for a Gateway whose name is too long for a label.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "long-gw-nginx-1a2b", Namespace: "default",
+				Annotations:     map[string]string{ngfGatewayNameLabel: "long-gw"},
+				OwnerReferences: replicaSetOwner(),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		},
+		// Evicted data plane pod: exec would fail, so it is skipped.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "evicted-gw-nginx", Namespace: "default",
+				Labels:          map[string]string{ngfGatewayNameLabel: "my-gw"},
+				OwnerReferences: replicaSetOwner(),
+			},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed},
+		},
+		// Control plane pod only: has no nginx container, so it must not be exec'd.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "nginx-gateway-fabric-abc", Namespace: "default"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx-gateway"}}},
+		},
+		// Bare pod that copies NGF's label but has no controller: never exec'd into.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "spoofed", Namespace: "default",
+				Labels: map[string]string{ngfGatewayNameLabel: "my-gw"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+		},
+		// Unrelated nginx pod.
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+		},
+	)
+
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = client
+	var execPods []string
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		assert.Equal(t, "nginx", container)
+		execPods = append(execPods, pod)
+		return []byte("nginx -T output"), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	NGFJobList()[1].Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	assert.ElementsMatch(t, []string{"my-gw-nginx-5d8f", "long-gw-nginx-1a2b"}, execPods)
+	assert.Len(t, result.Files, 2)
+}
+
+func TestImageTag(t *testing.T) {
+	assert.Equal(t, "2.1.0", imageTag("ghcr.io/nginx/nginx-gateway-fabric:2.1.0"))
+	assert.Equal(t, "2.1.0", imageTag("localhost:5000/ngf:2.1.0"))
+	assert.Equal(t, "2.1.0", imageTag("ngf:2.1.0@sha256:abc"))
+	assert.Equal(t, "", imageTag("localhost:5000/ngf"))
+	assert.Equal(t, "", imageTag("ngf@sha256:abc"))
+}
+
+func ngfDataPlaneTestPod() *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-nginx-abc", Namespace: "default",
+			Labels:          map[string]string{ngfGatewayNameLabel: "gw"},
+			OwnerReferences: replicaSetOwner(),
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+func findNGFJob(t *testing.T, name string) Job {
+	t.Helper()
+	for _, job := range NGFJobList() {
+		if job.Name == name {
+			return job
+		}
+	}
+	t.Fatalf("job %s not found", name)
+	return Job{}
+}
+
+func TestNGFJobList_DataPlaneExecJobs(t *testing.T) {
+	tests := []struct {
+		job         string
+		fileSuffix  string
+		commandPart string
+	}{
+		{"exec-nginx-v", "__nginx-V.txt", "-V"},
+		{"exec-agent-config", "__nginx-agent.conf.txt", "/etc/nginx-agent/nginx-agent.conf"},
+		{"exec-api-stats", "__api-stats.txt", "nginx-plus-api.sock"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.job, func(t *testing.T) {
+			dc := mock.SetupMockDataCollector(t)
+			dc.K8sCoreClientSet = fake.NewClientset(ngfDataPlaneTestPod())
+			dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+				assert.Equal(t, "nginx", container)
+				assert.Contains(t, strings.Join(command, " "), tt.commandPart)
+				return []byte("output"), nil
+			}
+
+			ch := make(chan JobResult, 1)
+			findNGFJob(t, tt.job).Execute(dc, context.Background(), ch)
+			result := <-ch
+
+			assert.NoError(t, result.Error)
+			assert.False(t, result.Skipped)
+			assert.Len(t, result.Files, 1)
+			for name := range result.Files {
+				assert.True(t, strings.HasSuffix(name, "gw-nginx-abc"+tt.fileSuffix), name)
+			}
+		})
+	}
+}
+
+func TestNGFJobList_ExcludeFlagsSkipJobs(t *testing.T) {
+	tests := []struct {
+		job string
+		set func(dc *data_collector.DataCollector)
+	}{
+		{"exec-agent-config", func(dc *data_collector.DataCollector) { dc.ExcludeAgentConfigs = true }},
+		{"exec-api-stats", func(dc *data_collector.DataCollector) { dc.ExcludeAPIStats = true }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.job, func(t *testing.T) {
+			dc := mock.SetupMockDataCollector(t)
+			dc.K8sCoreClientSet = fake.NewClientset(ngfDataPlaneTestPod())
+			dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+				t.Errorf("PodExecutor should not be called when the job is excluded")
+				return nil, nil
+			}
+			tt.set(dc)
+
+			ch := make(chan JobResult, 1)
+			findNGFJob(t, tt.job).Execute(dc, context.Background(), ch)
+			result := <-ch
+
+			assert.True(t, result.Skipped)
+			assert.Empty(t, result.Files)
+		})
+	}
+}
+
+func TestNGFJobList_CRDObjects_ClusterScopedOnce(t *testing.T) {
+	var queried []string
+	dc := mock.SetupMockDataCollector(t)
+	dc.Namespaces = []string{"default", "other"}
+	dc.QueryCRD = func(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error) {
+		queried = append(queried, crd.Resource+"/"+namespace)
+		return []byte(`{"items":[]}`), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "crd-objects").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.Equal(t, 1, countOf(queried, "gatewayclasses/"), "cluster-scoped resources are queried once with no namespace")
+	assert.Zero(t, countOf(queried, "gatewayclasses/default"))
+	assert.Contains(t, queried, "httproutes/default")
+	assert.Contains(t, queried, "httproutes/other")
+	assert.Contains(t, result.Files, filepath.Join(dc.BaseDir, "crds", "cluster", "gatewayclasses.json"))
+	assert.Contains(t, result.Files, filepath.Join(dc.BaseDir, "crds", "default", "gateways.json"))
+}
+
+func countOf(items []string, item string) int {
+	n := 0
+	for _, i := range items {
+		if i == item {
+			n++
+		}
+	}
+	return n
+}
+
+func TestNGFJobList_PodState(t *testing.T) {
+	dataPlane := ngfDataPlaneTestPod()
+	dataPlane.Status = corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		ContainerStatuses: []corev1.ContainerStatus{{
+			Name:         "nginx",
+			RestartCount: 3,
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{Reason: "OOMKilled", ExitCode: 137},
+			},
+		}},
+	}
+	controlPlane := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ngf-controller", Namespace: "nginx-gateway"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "nginx-gateway"}}},
+	}
+	unrelated := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
+	}
+
+	dc := mock.SetupMockDataCollector(t)
+	dc.Namespaces = []string{"default", "nginx-gateway"}
+	dc.K8sCoreClientSet = fake.NewClientset(dataPlane, controlPlane, unrelated)
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "ngf-pod-state").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	assert.Len(t, result.Files, 2, "unrelated pods are not included")
+
+	var state ngfPodState
+	content := result.Files[filepath.Join(dc.BaseDir, "pod-state", "default", "gw-nginx-abc.json")]
+	assert.NoError(t, json.Unmarshal(content, &state))
+	assert.Equal(t, "data-plane", state.Role)
+	assert.Equal(t, int32(3), state.Containers[0].RestartCount)
+	assert.Equal(t, "OOMKilled", state.Containers[0].LastState.Terminated.Reason)
+
+	assert.Contains(t, result.Files, filepath.Join(dc.BaseDir, "pod-state", "nginx-gateway", "ngf-controller.json"))
+}
+
+func TestNGFPlusAPIScript_DoesNotCollectKeyvals(t *testing.T) {
+	assert.NotContains(t, ngfPlusAPIScript, "keyvals", "keyval zones can hold tokens and client data")
+}
+
+func TestNGFJobList_ExecOutputIsRedacted(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewClientset(ngfDataPlaneTestPod())
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		return []byte("location / {\n  proxy_set_header Authorization 'Bearer abc123';\n  proxy_pass https://user:pw@backend/;\n}\n"), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "exec-nginx-t").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	for _, content := range result.Files {
+		assert.NotContains(t, string(content), "abc123")
+		assert.NotContains(t, string(content), "user:pw")
+		assert.Contains(t, string(content), "proxy_pass https://<redacted>@backend/;")
+	}
+	assert.Len(t, result.Files, 1)
+}
+
+func TestNGFJobList_CRDObjectsAreRedacted(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.QueryCRD = func(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error) {
+		if crd.Resource != "snippetsfilters" {
+			return []byte(`{"items":[]}`), nil
+		}
+		return []byte(`{"items":[{"spec":{"snippets":[{"context":"http","value":"proxy_set_header X-Api-Key \"live-key-123\";"}]}}]}`), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "crd-objects").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	content := string(result.Files[filepath.Join(dc.BaseDir, "crds", "default", "snippetsfilters.json")])
+	assert.NotContains(t, content, "live-key-123")
+	assert.Contains(t, content, "<redacted>")
+}
+
+func TestNGFJobList_PodStateIsRedacted(t *testing.T) {
+	pod := ngfDataPlaneTestPod()
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "nginx",
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{Message: "failed: password=hunter2"},
+		},
+	}}
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewClientset(pod)
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "ngf-pod-state").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	for _, content := range result.Files {
+		assert.NotContains(t, string(content), "hunter2")
+	}
+}
+
+func TestNGFJobList_ExecNginxGatewayVersion_FallbackSkipsPodWithoutOwner(t *testing.T) {
+	dc := mock.SetupMockDataCollector(t)
+	dc.K8sCoreClientSet = fake.NewClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "bare-controller", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "nginx-gateway", Image: "nginx-gateway@sha256:abc"}},
+		},
+	})
+	dc.PodExecutor = func(namespace, pod, container string, command []string, ctx context.Context) ([]byte, error) {
+		t.Errorf("PodExecutor should not be called for a pod without a workload owner")
+		return nil, nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "exec-nginx-gateway-version").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	assert.NoError(t, result.Error)
+	assert.Empty(t, result.Files)
+}
+
+func TestNGFPlusAPIScript_GuardsMissingCurlAndVersion(t *testing.T) {
+	assert.Contains(t, ngfPlusAPIScript, "command -v curl")
+	assert.Contains(t, ngfPlusAPIScript, `[ -z "$V" ]`)
+	assert.NotContains(t, ngfPlusAPIScript, "curl -s --unix-socket", "every curl call needs --max-time")
+}
+
+func TestNGFJobList_CRDObjects_FallsBackToServedVersion(t *testing.T) {
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: "gateway.nginx.org", Resource: "nginxproxies"}, "")
+	var nginxProxyVersions []string
+	dc := mock.SetupMockDataCollector(t)
+	dc.Namespaces = []string{"ns1", "ns2"}
+	dc.QueryCRD = func(crd crds.Crd, namespace string, ctx context.Context) ([]byte, error) {
+		switch crd.Resource {
+		case "nginxproxies":
+			nginxProxyVersions = append(nginxProxyVersions, namespace+"/"+crd.Version)
+			if crd.Version != "v1alpha1" {
+				return nil, notFound
+			}
+		case "observabilitypolicies":
+			return nil, fmt.Errorf("forbidden")
+		}
+		return []byte(`{"items":[]}`), nil
+	}
+
+	ch := make(chan JobResult, 1)
+	findNGFJob(t, "crd-objects").Execute(dc, context.Background(), ch)
+	result := <-ch
+
+	// The fallback is only probed once: the second namespace goes straight to the served version.
+	assert.Equal(t, []string{"ns1/v1alpha2", "ns1/v1alpha1", "ns2/v1alpha1"}, nginxProxyVersions)
+	for _, namespace := range dc.Namespaces {
+		assert.Contains(t, result.Files, filepath.Join(dc.BaseDir, "crds", namespace, "nginxproxies.json"))
+		// Errors other than NotFound do not trigger the fallback.
+		assert.NotContains(t, result.Files, filepath.Join(dc.BaseDir, "crds", namespace, "observabilitypolicies.json"))
+	}
 }

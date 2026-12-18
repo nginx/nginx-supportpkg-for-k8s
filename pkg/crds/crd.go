@@ -22,6 +22,9 @@ type Crd struct {
 	Resource string
 	Group    string
 	Version  string
+	// FallbackVersion is queried when the cluster does not serve Version. It is optional.
+	FallbackVersion string
+	ClusterScoped   bool
 }
 
 func GetNICCRDList() []Crd {
@@ -90,28 +93,30 @@ func GetNICCRDList() []Crd {
 	return crdList
 }
 
+// GetNGFCRDList returns the NGF resources collected by the ngf product: the gateway.nginx.org CRDs shipped
+// with the NGF chart and the Gateway API resources NGF reconciles. Resources that are not installed in the
+// cluster (for example CRDs added in newer NGF versions) are skipped at collection time. NginxProxy and
+// ObservabilityPolicy are v1alpha2 in current NGF releases and fall back to v1alpha1 for NGF 1.x.
 func GetNGFCRDList() []Crd {
 	crdList := []Crd{
-		{
-			Resource: "clientsettingspolicies",
-			Group:    "gateway.nginx.org",
-			Version:  "v1alpha1",
-		},
-		{
-			Resource: "nginxgateways",
-			Group:    "gateway.nginx.org",
-			Version:  "v1alpha1",
-		},
-		{
-			Resource: "nginxproxies",
-			Group:    "gateway.nginx.org",
-			Version:  "v1alpha1",
-		},
-		{
-			Resource: "observabilitypolicies",
-			Group:    "gateway.nginx.org",
-			Version:  "v1alpha1",
-		},
+		{Resource: "accesspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "authenticationfilters", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "clientsettingspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "externalloadbalancers", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "nginxgateways", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "nginxproxies", Group: "gateway.nginx.org", Version: "v1alpha2", FallbackVersion: "v1alpha1"},
+		{Resource: "observabilitypolicies", Group: "gateway.nginx.org", Version: "v1alpha2", FallbackVersion: "v1alpha1"},
+		{Resource: "payloadprocessors", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "proxysettingspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "ratelimitpolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "snippetsfilters", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "snippetspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "upstreamsettingspolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "wafpolicies", Group: "gateway.nginx.org", Version: "v1alpha1"},
+		{Resource: "gatewayclasses", Group: "gateway.networking.k8s.io", Version: "v1", ClusterScoped: true},
+		{Resource: "gateways", Group: "gateway.networking.k8s.io", Version: "v1"},
+		{Resource: "httproutes", Group: "gateway.networking.k8s.io", Version: "v1"},
+		{Resource: "grpcroutes", Group: "gateway.networking.k8s.io", Version: "v1"},
 	}
 	return crdList
 }
@@ -146,4 +151,3 @@ func GetPLMCRDList() []Crd {
 	}
 	return crdList
 }
-

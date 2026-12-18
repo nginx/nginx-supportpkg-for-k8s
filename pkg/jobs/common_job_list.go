@@ -32,6 +32,53 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// restartedContainers returns the names of the containers of a pod that have restarted at least once.
+func restartedContainers(pod *corev1.Pod) map[string]bool {
+	restarted := make(map[string]bool)
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.RestartCount > 0 {
+			restarted[status.Name] = true
+		}
+	}
+	return restarted
+}
+
+// collectContainerLog stores the current (or previous, after a restart) log of a container in result, applying the
+// --tail and --since limits. A missing previous log is not an error: Kubernetes only keeps it for the last restart.
+func collectContainerLog(dc *data_collector.DataCollector, result *JobResult, namespace, pod, container string, previous bool) {
+	suffix := ".txt"
+	if previous {
+		suffix = ".previous.txt"
+	}
+	options := &corev1.PodLogOptions{Container: container, Previous: previous}
+	if dc.LogTailLines > 0 {
+		options.TailLines = &dc.LogTailLines
+	}
+	if dc.LogSince > 0 {
+		// The API rejects 0, so a positive sub-second duration is rounded up to one second.
+		sinceSeconds := max(int64(dc.LogSince.Seconds()), 1)
+		options.SinceSeconds = &sinceSeconds
+	}
+	dc.Debugf("Collecting logs for %s/%s container %s (previous=%t)", namespace, pod, container, previous)
+
+	podLogs, err := dc.K8sCoreClientSet.CoreV1().Pods(namespace).GetLogs(pod, options).Stream(context.TODO())
+	if err != nil {
+		dc.Logger.Printf("\tCould not get logs for pod %s/%s: %v\n", namespace, pod, err)
+		return
+	}
+	buf := new(bytes.Buffer)
+	if _, err := io.Copy(buf, podLogs); err != nil {
+		result.Error = err
+		dc.Logger.Printf("\tCould not copy log buffer for pod %s/%s: %v\n", namespace, pod, err)
+	} else {
+		result.Files[filepath.Join(dc.BaseDir, "logs", namespace, fmt.Sprintf("%s__%s%s", pod, container, suffix))] = buf.Bytes()
+	}
+	if err := podLogs.Close(); err != nil {
+		result.Error = err
+		dc.Logger.Printf("\tCould not close logs for pod %s/%s: %v\n", namespace, pod, err)
+	}
+}
+
 func CommonJobList() []Job {
 	jobList := []Job{
 		{
@@ -62,26 +109,11 @@ func CommonJobList() []Job {
 						dc.Logger.Printf("\tCould not retrieve pod list for namespace %s: %v\n", namespace, err)
 					}
 					for _, pod := range pods.Items {
+						restarted := restartedContainers(&pod)
 						for _, container := range pod.Spec.Containers {
-							logFileName := filepath.Join(dc.BaseDir, "logs", namespace, fmt.Sprintf("%s__%s.txt", pod.Name, container.Name))
-							bufferedLogs := dc.K8sCoreClientSet.CoreV1().Pods(namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: container.Name})
-							podLogs, err := bufferedLogs.Stream(context.TODO())
-							if err != nil {
-								dc.Logger.Printf("\tCould not get logs for pod %s/%s: %v\n", namespace, pod.Name, err)
-							} else {
-								buf := new(bytes.Buffer)
-								_, err := io.Copy(buf, podLogs)
-								if err != nil {
-									jobResult.Error = err
-									dc.Logger.Printf("\tCould not copy log buffer for pod %s/%s: %v\n", namespace, pod.Name, err)
-								} else {
-									jobResult.Files[logFileName] = buf.Bytes()
-								}
-								err = podLogs.Close()
-								if err != nil {
-									jobResult.Error = err
-									dc.Logger.Printf("\tCould not close logs for pod %s/%s: %v\n", namespace, pod.Name, err)
-								}
+							collectContainerLog(dc, &jobResult, namespace, pod.Name, container.Name, false)
+							if restarted[container.Name] {
+								collectContainerLog(dc, &jobResult, namespace, pod.Name, container.Name, true)
 							}
 						}
 					}
